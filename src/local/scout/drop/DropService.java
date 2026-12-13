@@ -36,7 +36,7 @@ public final class DropService extends Service {
     static final String STATE_CHANGED = "local.scout.drop.STATE";
 
     static final String EXTRA_TARGET = "target", EXTRA_NAME = "name",
-        EXTRA_FILES = "files", EXTRA_URL = "url";
+        EXTRA_FILES = "files", EXTRA_URL = "url", EXTRA_REQUEST = "request";
 
     private static final String CH_STATUS = "status", CH_ASK = "ask", CH_DONE = "done";
     private static final int ID_FG = 1, ID_ASK = 2, ID_SEND = 3;
@@ -51,13 +51,16 @@ public final class DropService extends Service {
     private DropClient receiver;
     // Main thread only. Each callback belongs to one request, even across cancel/retry.
     private static final class SendRequest {
-        boolean advertising;
+        final String id;
+        boolean advertising, cancelling;
         DropClient client;
+        Runnable terminal;
+        SendRequest(String id) { this.id = id; }
     }
     private SendRequest currentSend;
     private int sendStartsInFlight;
     private boolean destroyed;
-    private int failures;
+    private int failures, receiveGeneration;
     private final android.content.BroadcastReceiver coexist = new android.content.BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             String a=i.getAction(); String why=null;
@@ -73,7 +76,7 @@ public final class DropService extends Service {
             }
             if (why != null) {
                 stopReceiver();
-                if (currentSend != null && currentSend.client == null) sendDone("Can't send", why, "failed");
+                if (currentSend != null) cancelSend(currentSend);
                 else new Thread(() -> DropClient.run("cancel")).start();
                 setStatus("Stopped: " + why);
             }
@@ -89,7 +92,12 @@ public final class DropService extends Service {
     }
 
     static void command(Context c, String action) {
-        c.startForegroundService(new Intent(c, DropService.class).setAction(action));
+        command(c, action, null);
+    }
+
+    static void command(Context c, String action, String requestId) {
+        c.startForegroundService(new Intent(c, DropService.class).setAction(action)
+                .putExtra(EXTRA_REQUEST, requestId));
     }
 
     @Override public void onCreate() {
@@ -115,6 +123,8 @@ public final class DropService extends Service {
         unregisterReceiver(coexist);
         main.removeCallbacks(expire);
         clearSend();
+        if (receiving) Ble.stop();
+        if (receiver != null) receiver.close();
         super.onDestroy();
     }
 
@@ -125,14 +135,21 @@ public final class DropService extends Service {
         if(intent==null){stopSelf();return START_NOT_STICKY;}
         String action = intent.getAction();
         if (action == null) action = RECEIVE_ON;
-        if (RECEIVE_ON.equals(action) && !intent.getBooleanExtra("conflict_checked",false)) {
+        if (RECEIVE_ON.equals(action) && !receiving && !intent.getBooleanExtra("conflict_checked",false)) {
             Intent next=new Intent(intent).putExtra("conflict_checked",true);
-            Conflicts.check(this,why->{if(why!=null){setStatus("Stopped: "+why);done("Scout Drop unavailable",why,null);stopIfIdle();}else onStartCommand(next,flags,startId);});
+            int generation = ++receiveGeneration;
+            Conflicts.check(this, why -> {
+                if (destroyed || generation != receiveGeneration) return;
+                if (why != null) {
+                    stopReceiver("Stopped: " + why);
+                    done("Scout Drop unavailable", why, null);
+                } else onStartCommand(next, flags, startId);
+            });
             return START_NOT_STICKY;
         }
         switch (action) {
             case RECEIVE_ON:
-                if (!prefs(this).getBoolean("enabled", true)) { setStatus("Scout Drop is off"); stopSelf(); break; }
+                if (!prefs(this).getBoolean("enabled", true)) { setStatus("Scout Drop is off"); stopIfIdle(); break; }
                 if (android.os.Build.VERSION.SDK_INT >= 31 && !getSystemService(AlarmManager.class).canScheduleExactAlarms()) {
                     setStatus("Allow alarms and reminders in Scout Drop settings to receive");
                     done("Scout Drop needs alarm access", "Open Scout Drop to allow alarms and reminders", new Intent(this, MainActivity.class));
@@ -145,8 +162,11 @@ public final class DropService extends Service {
                 getSystemService(AlarmManager.class).setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP,until,self(RECEIVE_OFF));
                 prefs(this).edit().putLong("receive_until", until).apply();
                 main.removeCallbacks(expire); main.postDelayed(expire, 600000);
-                Ble.start(this);
-                startReceiver();
+                if (!receiving) {
+                    Ble.start(this);
+                    receiving = true;
+                    startReceiver();
+                }
                 break;
             case RECEIVE_OFF:
                 prefs(this).edit().putBoolean("receive", false).apply();
@@ -156,9 +176,15 @@ public final class DropService extends Service {
                 startSend(intent);
                 break;
             case CANCEL_SEND:
-                if (currentSend == null) stopIfIdle();
-                else if (currentSend.client == null) sendDone("Send cancelled", null, "cancelled");
-                else new Thread(() -> DropClient.run("cancel")).start();
+                if (currentSend == null) {
+                    // A stale notification must not shut down discovery in a new picker.
+                    if (!receiving && receiver == null && sendStartsInFlight == 0) {
+                        stopForeground(STOP_FOREGROUND_REMOVE);
+                        stopSelf();
+                    }
+                } else if (java.util.Objects.equals(currentSend.id, intent.getStringExtra(EXTRA_REQUEST))) {
+                    cancelSend(currentSend);
+                }
                 break;
             case ACCEPT:
             case DECLINE:
@@ -175,29 +201,37 @@ public final class DropService extends Service {
     private final Runnable expire = () -> { prefs(this).edit().putBoolean("receive", false).apply(); stopReceiver(); };
 
     private void startReceiver() {
-        if (receiver != null) return;
-        setStatus("Starting AWDL…");
-        receiving = true;
-        new Thread(() -> {
+        if (destroyed || !receiving || receiver != null) return;
+        final int generation = receiveGeneration;
+        setStatus("Starting AirDrop…");
+        RadioQueue.enqueue(() -> {
             DropClient.Result up = DropClient.run("start");
             main.post(() -> {
-                if (!prefs(this).getBoolean("receive", false)) return;
+                if (destroyed || !receiving || generation != receiveGeneration) return;
                 if (!up.ok()) {
-                    receiving = false;
-                    prefs(this).edit().putBoolean("receive", false).apply();
-                    setStatus("Can't start: " + up.err);
-                    stopIfIdle();
+                    stopReceiver("Couldn't start receiving: " + up.err);
                     return;
                 }
                 receiver = DropClient.stream(new DropClient.Listener() {
-                    @Override public void onEvent(JSONObject e) { main.post(() -> onReceiveEvent(e)); }
-                    @Override public void onExit(int code, String err) { main.post(() -> onReceiverExit(code, err)); }
+                    @Override public void onEvent(JSONObject e) {
+                        main.post(() -> {
+                            if (!destroyed && receiving && generation == receiveGeneration) onReceiveEvent(e);
+                        });
+                    }
+                    @Override public void onExit(int code, String err) {
+                        main.post(() -> {
+                            if (!destroyed && receiving && generation == receiveGeneration) onReceiverExit(code, err);
+                        });
+                    }
                 }, "receive", deviceName(this));
             });
-        }).start();
+        });
     }
 
-    private void stopReceiver() {
+    private void stopReceiver() { stopReceiver("Off"); }
+
+    private void stopReceiver(String message) {
+        receiveGeneration++;
         if (receiving) Ble.stop();
         receiving = false;
         getSystemService(AlarmManager.class).cancel(self(RECEIVE_OFF));
@@ -208,24 +242,19 @@ public final class DropService extends Service {
             receiver = null;
         }
         nm.cancel(ID_ASK);
-        setStatus("Off");
+        setStatus(message);
         stopIfIdle();
     }
 
     private void onReceiverExit(int code, String err) {
         receiver = null;
-        if (!prefs(this).getBoolean("receive", false)) return;
-        // The radio went away (Wi-Fi roamed, owlyd restarted): try again a
-        // few times before giving up.
+        final int generation = receiveGeneration;
         if (++failures <= 3) {
-            setStatus("Restarting… (" + err + ")");
-            main.postDelayed(this::startReceiver, 3000);
-        } else {
-            receiving = false;
-            prefs(this).edit().putBoolean("receive", false).apply();
-            setStatus("Stopped: " + err);
-            stopIfIdle();
-        }
+            setStatus("Restarting receiving…");
+            main.postDelayed(() -> {
+                if (generation == receiveGeneration) startReceiver();
+            }, 3000);
+        } else stopReceiver("Receiving stopped: " + err);
     }
 
     private void onReceiveEvent(JSONObject e) {
@@ -354,11 +383,14 @@ public final class DropService extends Service {
     // ---- send ------------------------------------------------------------
 
     private void startSend(Intent intent) {
+        String id = intent.getStringExtra(EXTRA_REQUEST);
         if (currentSend != null) {
-            done("AirDrop busy", "Another send is still running", null);
+            if (!java.util.Objects.equals(currentSend.id, id)) {
+                sendState(id, "Another send is still running. Try this share again once it finishes.", "busy");
+            }
             return;
         }
-        SendRequest request = new SendRequest();
+        SendRequest request = new SendRequest(id);
         currentSend = request;
         foreground();
         Conflicts.check(this, why -> {
@@ -376,7 +408,7 @@ public final class DropService extends Service {
         Ble.start(this);
         request.advertising = true;
         sendStartsInFlight++;
-        new Thread(() -> {
+        RadioQueue.enqueue(() -> {
             DropClient.Result up = DropClient.run("start");
             main.post(() -> {
                 sendStartsInFlight--;
@@ -389,7 +421,7 @@ public final class DropService extends Service {
                     if (currentSend == request) transmit(request, intent);
                 }, MAC_WAKE_MS);
             });
-        }).start();
+        });
     }
 
     private void transmit(SendRequest request, Intent intent) {
@@ -413,9 +445,15 @@ public final class DropService extends Service {
             }); }
             @Override public void onExit(int code, String err) { main.post(() -> {
                 if (currentSend != request) return;
-                if ("delivered".equals(result)) sendDone("Sent to " + name, null, "delivered");
-                else if ("declined".equals(result)) sendDone(name + " declined", null, "declined");
-                else sendDone("Couldn't send to " + name, result != null ? result : err, "failed");
+                Runnable complete = () -> {
+                    if ("delivered".equals(result)) sendDone("Sent to " + name, null, "delivered");
+                    else if ("declined".equals(result)) sendDone(name + " declined", null, "declined");
+                    else if ("cancelled".equals(result) || "canceled".equals(result)) {
+                        sendDone("Send cancelled", null, "cancelled");
+                    } else sendDone("Couldn't send to " + name, result != null ? result : err, "failed");
+                };
+                if (request.cancelling) request.terminal = complete;
+                else complete.run();
             }); }
         };
         request.client = url != null ? DropClient.stream(listener, "sendurl", target, url)
@@ -442,20 +480,44 @@ public final class DropService extends Service {
         return "application/octet-stream";
     }
 
+    private void cancelSend(SendRequest request) {
+        if (request.cancelling) return;
+        if (request.client == null) {
+            sendDone("Send cancelled", null, "cancelled");
+            return;
+        }
+        request.cancelling = true;
+        progress("Cancelling…", -1, -1);
+        request.client.cancelTransfer((prevented, error) -> main.post(() -> {
+            if (currentSend != request) return;
+            request.cancelling = false;
+            if (prevented) sendDone("Send cancelled", null, "cancelled");
+            else if (request.terminal != null) request.terminal.run();
+            else if (error != null) progress("Couldn't cancel. You can try again.", -1, -1);
+        }));
+    }
+
     private void clearSend() {
         if (currentSend == null) return;
         if (currentSend.advertising) Ble.stop();
+        if (currentSend.client != null) currentSend.client.close();
         currentSend = null;
         nm.cancel(ID_SEND);
     }
 
     private void sendDone(String title, String text, String outcome) {
+        String id = currentSend.id;
         clearSend();
         // Remove the Cancel action if we still have to wait for daemon startup.
         if (sendStartsInFlight != 0 && !receiving) foreground();
         done(title, text, null);
-        sendBroadcast(new Intent(STATE_CHANGED).setPackage(getPackageName()).putExtra("progress",title+(text==null?"":": "+text)).putExtra("sendResult",outcome));
+        sendState(id, title + (text == null ? "" : ": " + text), outcome);
         stopIfIdle();
+    }
+
+    private void sendState(String id, String message, String outcome) {
+        sendBroadcast(new Intent(STATE_CHANGED).setPackage(getPackageName())
+                .putExtra(EXTRA_REQUEST, id).putExtra("progress", message).putExtra("sendResult", outcome));
     }
 
     private long lastProgress;
@@ -468,7 +530,7 @@ public final class DropService extends Service {
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle(title)
             .setOngoing(true)
-            .addAction(new Notification.Action.Builder(null, "Cancel", self(CANCEL_SEND)).build());
+            .addAction(new Notification.Action.Builder(null, "Cancel", sendCancelIntent()).build());
         if (total > 0) {
             int pct = (int) (sent * 100 / total);
             b.setProgress(100, pct, false).setContentText(size(sent).trim() + " of " + size(total).trim());
@@ -476,7 +538,7 @@ public final class DropService extends Service {
             b.setProgress(0, 0, true);
         }
         nm.notify(ID_SEND, b.build());
-        sendBroadcast(new Intent(STATE_CHANGED).setPackage(getPackageName()).putExtra("progress",title+(total>0?" "+size(sent)+" /"+size(total):"")));
+        sendState(currentSend.id, title + (total > 0 ? " " + size(sent) + " /" + size(total) : ""), null);
     }
 
     // ---- plumbing --------------------------------------------------------
@@ -490,6 +552,14 @@ public final class DropService extends Service {
         if (open != null) b.setContentIntent(PendingIntent.getActivity(this, nextId, open,
             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
         nm.notify(nextId++, b.build());
+    }
+
+    private PendingIntent sendCancelIntent() {
+        String id = currentSend.id;
+        Intent intent = new Intent(this, DropService.class).setAction(CANCEL_SEND)
+                .setData(Uri.fromParts("scoutdrop-send", id == null ? "legacy" : id, null))
+                .putExtra(EXTRA_REQUEST, id);
+        return PendingIntent.getForegroundService(this, 0, intent, PendingIntent.FLAG_IMMUTABLE);
     }
 
     private PendingIntent self(String action) {
@@ -513,7 +583,7 @@ public final class DropService extends Service {
              .addAction(new Notification.Action.Builder(null, "Turn off", self(RECEIVE_OFF)).build());
         } else if (currentSend != null) {
             b.setContentTitle("AirDrop").setContentText("Sending\u2026")
-             .addAction(new Notification.Action.Builder(null, "Cancel", self(CANCEL_SEND)).build());
+             .addAction(new Notification.Action.Builder(null, "Cancel", sendCancelIntent()).build());
         } else {
             b.setContentTitle("AirDrop").setContentText("Starting\u2026");
         }
@@ -538,7 +608,7 @@ public final class DropService extends Service {
                 TileService.requestListeningState(this, new ComponentName(this, ReceiveTile.class));
             } catch (Exception ignored) { }
             // Nobody needs the radio: give the Wi-Fi back to itself.
-            new Thread(() -> DropClient.run("stop")).start();
+            RadioQueue.enqueue(() -> DropClient.run("stop"));
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
         }

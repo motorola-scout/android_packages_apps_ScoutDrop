@@ -1,0 +1,96 @@
+package local.scout.drop;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+/** Host regression checks for the dispatch boundary and shared radio queue. */
+public final class SendLifecycleTest {
+    public static void main(String[] args) throws Exception {
+        cancelWhileProviderIsBlocked();
+        cancelAfterDispatchBegins();
+        staleShutdownBeforeRetry();
+        System.out.println("ScoutDrop lifecycle: 3 host checks passed");
+    }
+
+    private static void cancelWhileProviderIsBlocked() throws Exception {
+        SendGate gate = new SendGate();
+        AtomicInteger offers = new AtomicInteger();
+        CountDownLatch opening = new CountDownLatch(1), release = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread provider = background(failure, () -> {
+            opening.countDown();
+            await(release);
+            gate.dispatch(offers::incrementAndGet);
+        });
+        await(opening);
+        gate.requestCancel();
+        check(gate.cancel(() -> { throw new AssertionError("not yet active"); }), "cancel locally");
+        release.countDown();
+        join(provider, failure);
+        check(offers.get() == 0, "no offer from the cancelled file");
+        SendGate retry = new SendGate();
+        check(retry.dispatch(offers::incrementAndGet), "retry dispatches");
+        check(!retry.dispatch(offers::incrementAndGet) && offers.get() == 1, "claim once");
+    }
+
+    private static void cancelAfterDispatchBegins() throws Exception {
+        SendGate gate = new SendGate();
+        CountDownLatch writing = new CountDownLatch(1), release = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        List<String> calls = new ArrayList<>();
+        Thread writer = background(failure, () -> gate.dispatch(() -> {
+            writing.countDown();
+            await(release);
+            calls.add("send");
+        }));
+        await(writing);
+        gate.requestCancel();
+        Thread cancel = background(failure, () -> {
+            check(!gate.cancel(() -> calls.add("cancel")), "already active");
+        });
+        release.countDown();
+        join(writer, failure);
+        join(cancel, failure);
+        check(calls.equals(Arrays.asList("send", "cancel")), "cancel ordered after write");
+        gate.finish();
+        gate.cancel(() -> { throw new AssertionError("finished sends aren't cancelled again"); });
+    }
+
+    private static void staleShutdownBeforeRetry() throws Exception {
+        CountDownLatch end = new CountDownLatch(1), shutdown = new CountDownLatch(1);
+        List<String> calls = new ArrayList<>();
+        RadioQueue.enqueue(() -> {
+            try { await(shutdown); } catch (Exception e) { throw new AssertionError(e); }
+            calls.add("old stop");
+        });
+        RadioQueue.enqueue(() -> { calls.add("new start"); end.countDown(); });
+        shutdown.countDown();
+        await(end);
+        check(calls.equals(Arrays.asList("old stop", "new start")), "shutdown cannot overtake retry");
+    }
+
+    private static Thread background(AtomicReference<Throwable> failure, SendGate.Operation body) {
+        Thread t = new Thread(() -> {
+            try { body.run(); } catch (Throwable t1) { failure.compareAndSet(null, t1); }
+        });
+        t.setDaemon(true);
+        t.start();
+        return t;
+    }
+    private static void join(Thread t, AtomicReference<Throwable> failure) throws Exception {
+        t.join(3000);
+        check(!t.isAlive(), "worker finished");
+        if (failure.get() != null) throw new AssertionError(failure.get());
+    }
+    private static void await(CountDownLatch latch) throws Exception {
+        check(latch.await(3, TimeUnit.SECONDS), "latch reached");
+    }
+    private static void check(boolean condition, String reason) {
+        if (!condition) throw new AssertionError(reason);
+    }
+}
