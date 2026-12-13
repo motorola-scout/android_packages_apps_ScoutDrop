@@ -35,7 +35,7 @@ public final class ShareActivity extends Activity {
     private DropClient browse;
     private String url, requestId;
     private int browses, discovery;
-    private boolean ble, sending, closed, delivered;
+    private boolean ble, radioHeld, sending, closed, delivered;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -133,14 +133,20 @@ public final class ShareActivity extends Activity {
             ble = true;
             Ble.kick(this);
             ui.postDelayed(kicker, KICK_MS);
-            RadioQueue.enqueue(() -> {
+            RadioQueue.acquire(() -> {
                 DropClient.Result start = DropClient.run("start");
-                ui.post(() -> {
-                    if (closed || sending || discovery != attempt) return;
-                    if (start.ok()) browse(attempt);
-                    else discoveryFailed("Couldn’t start discovery. Check Bluetooth and Wi-Fi.");
-                });
-            });
+                if (start.ok()) return null;
+                return "Couldn’t start discovery. Check Bluetooth and Wi-Fi.";
+            }, error -> ui.post(() -> {
+                if (closed || sending || discovery != attempt) {
+                    if (error == null) RadioQueue.release(() -> DropClient.run("stop"));
+                    return;
+                }
+                if (error == null) {
+                    radioHeld = true;
+                    browse(attempt);
+                } else discoveryFailed(error);
+            }));
         });
     }
 
@@ -157,6 +163,10 @@ public final class ShareActivity extends Activity {
         ui.removeCallbacks(kicker);
         if (browse != null) { browse.close(); browse = null; }
         if (ble) { Ble.stop(); ble = false; }
+        if (radioHeld) {
+            radioHeld = false;
+            RadioQueue.release(() -> DropClient.run("stop"));
+        }
     }
 
     private void discoveryFailed(String message) {

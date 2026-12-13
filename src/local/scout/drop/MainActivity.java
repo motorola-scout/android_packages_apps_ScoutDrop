@@ -29,6 +29,7 @@ import java.util.Locale;
 public final class MainActivity extends Activity {
     private static final int RECEIVE_PERMISSIONS = 1;
     private static final int ENABLE_BLUETOOTH = 2;
+    private static final int STARTUP_PERMISSIONS = 3;
     private TextView state, stats;
     private Button alarms, receive, diagnostics;
     private Switch master;
@@ -137,7 +138,7 @@ public final class MainActivity extends Activity {
         refresh();
         if (b == null) {
             ArrayList<String> missing = missingReceivePermissions();
-            if (!missing.isEmpty()) requestPermissions(missing.toArray(new String[0]), 3);
+            if (!missing.isEmpty()) requestPermissions(missing.toArray(new String[0]), STARTUP_PERMISSIONS);
         }
     }
 
@@ -255,10 +256,14 @@ public final class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grants) {
         super.onRequestPermissionsResult(requestCode, permissions, grants);
-        if (requestCode != RECEIVE_PERMISSIONS) return;
-        if (missingReceivePermissions().isEmpty()) startReceiving();
-        else Toast.makeText(this, "Allow nearby-device access and notifications in App info to receive.",
-            Toast.LENGTH_LONG).show();
+        if (requestCode != RECEIVE_PERMISSIONS && requestCode != STARTUP_PERMISSIONS) return;
+        if (!missingReceivePermissions().isEmpty()) {
+            Toast.makeText(this, "Allow nearby-device access and notifications in App info to receive.",
+                Toast.LENGTH_LONG).show();
+            return;
+        }
+        // The first-launch prompt must not turn receiving on by itself.
+        if (requestCode == RECEIVE_PERMISSIONS) startReceiving();
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {

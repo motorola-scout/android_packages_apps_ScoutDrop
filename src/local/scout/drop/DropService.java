@@ -27,6 +27,8 @@ import org.json.JSONObject;
  */
 public final class DropService extends Service {
     private static final long MAC_WAKE_MS = 4000;
+    /** Conflict cancels wait for the daemon; don't sit on "Cancelling…" forever. */
+    private static final long CANCEL_TIMEOUT_MS = 10000;
     static final String RECEIVE_ON = "local.scout.drop.RECEIVE_ON";
     static final String RECEIVE_OFF = "local.scout.drop.RECEIVE_OFF";
     static final String SEND = "local.scout.drop.SEND";
@@ -52,15 +54,20 @@ public final class DropService extends Service {
     // Main thread only. Each callback belongs to one request, even across cancel/retry.
     private static final class SendRequest {
         final String id;
-        boolean advertising, cancelling;
+        boolean advertising, cancelling, radio;
         DropClient client;
-        Runnable terminal;
+        Runnable terminal, giveUp;
         SendRequest(String id) { this.id = id; }
     }
     private SendRequest currentSend;
     private int sendStartsInFlight;
     private boolean destroyed;
-    private int failures, receiveGeneration;
+    private int failures;
+    private int lastStartId;
+    private final ReceiveGate receiveGate = new ReceiveGate();
+    /** This service holds one radio reference for the receiver. */
+    private boolean receiveRadio;
+    private Runnable receiveRestart;
     private final android.content.BroadcastReceiver coexist = new android.content.BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             String a=i.getAction(); String why=null;
@@ -122,51 +129,53 @@ public final class DropService extends Service {
         destroyed = true;
         unregisterReceiver(coexist);
         main.removeCallbacks(expire);
+        if (receiveRestart != null) main.removeCallbacks(receiveRestart);
         clearSend();
+        receiveGate.stop();
         if (receiving) Ble.stop();
-        if (receiver != null) receiver.close();
+        receiving = false;
+        if (receiver != null) {
+            receiver.close();
+            receiver = null;
+        }
+        // A start still queued releases its own hold from its callback.
+        if (receiveRadio) {
+            receiveRadio = false;
+            releaseRadio();
+        }
+        prefs(this).edit().putBoolean("receive", false).putLong("receive_until", 0).apply();
         super.onDestroy();
     }
 
     @Override public IBinder onBind(Intent i) { return null; }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        lastStartId = startId;
         foreground();
-        if(intent==null){stopSelf();return START_NOT_STICKY;}
+        if(intent==null){stopSelf(startId);return START_NOT_STICKY;}
         String action = intent.getAction();
         if (action == null) action = RECEIVE_ON;
-        if (RECEIVE_ON.equals(action) && !receiving && !intent.getBooleanExtra("conflict_checked",false)) {
-            Intent next=new Intent(intent).putExtra("conflict_checked",true);
-            int generation = ++receiveGeneration;
-            Conflicts.check(this, why -> {
-                if (destroyed || generation != receiveGeneration) return;
-                if (why != null) {
-                    stopReceiver("Stopped: " + why);
-                    done("Scout Drop unavailable", why, null);
-                } else onStartCommand(next, flags, startId);
-            });
-            return START_NOT_STICKY;
-        }
         switch (action) {
             case RECEIVE_ON:
-                if (!prefs(this).getBoolean("enabled", true)) { setStatus("Scout Drop is off"); stopIfIdle(); break; }
-                if (android.os.Build.VERSION.SDK_INT >= 31 && !getSystemService(AlarmManager.class).canScheduleExactAlarms()) {
-                    setStatus("Allow alarms and reminders in Scout Drop settings to receive");
-                    done("Scout Drop needs alarm access", "Open Scout Drop to allow alarms and reminders", new Intent(this, MainActivity.class));
-                    stopIfIdle();
+                int generation = receiveGate.onRequest();
+                if (generation == 0) {
+                    // Already checking, starting, or receiving. Don't bump the
+                    // generation out from under the attempt in flight.
+                    joinReceive();
                     break;
                 }
-                prefs(this).edit().putBoolean("receive", true).apply();
-                failures = 0;
-                long until = android.os.SystemClock.elapsedRealtime() + 600000;
-                getSystemService(AlarmManager.class).setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP,until,self(RECEIVE_OFF));
-                prefs(this).edit().putLong("receive_until", until).apply();
-                main.removeCallbacks(expire); main.postDelayed(expire, 600000);
-                if (!receiving) {
-                    Ble.start(this);
-                    receiving = true;
-                    startReceiver();
-                }
+                Conflicts.check(this, why -> {
+                    if (destroyed || !receiveGate.current(generation)) {
+                        if (!destroyed) finishIdleReceive();
+                        return;
+                    }
+                    if (why != null) {
+                        stopReceiver("Stopped: " + why);
+                        done("Scout Drop unavailable", why, null);
+                        return;
+                    }
+                    continueReceive(generation);
+                });
                 break;
             case RECEIVE_OFF:
                 prefs(this).edit().putBoolean("receive", false).apply();
@@ -177,11 +186,10 @@ public final class DropService extends Service {
                 break;
             case CANCEL_SEND:
                 if (currentSend == null) {
-                    // A stale notification must not shut down discovery in a new picker.
-                    if (!receiving && receiver == null && sendStartsInFlight == 0) {
-                        stopForeground(STOP_FOREGROUND_REMOVE);
-                        stopSelf();
-                    }
+                    // A stale notification must not shut down discovery or a receive
+                    // attempt that has not taken a send. stopIfIdle leaves the radio
+                    // to whoever still holds it.
+                    stopIfIdle();
                 } else if (java.util.Objects.equals(currentSend.id, intent.getStringExtra(EXTRA_REQUEST))) {
                     cancelSend(currentSend);
                 }
@@ -200,38 +208,116 @@ public final class DropService extends Service {
 
     private final Runnable expire = () -> { prefs(this).edit().putBoolean("receive", false).apply(); stopReceiver(); };
 
-    private void startReceiver() {
-        if (destroyed || !receiving || receiver != null) return;
-        final int generation = receiveGeneration;
+    /** A duplicate RECEIVE_ON refreshes the window or repairs a missing receiver. */
+    private void joinReceive() {
+        ReceiveGate.Phase phase = receiveGate.phase();
+        if (phase == ReceiveGate.Phase.CHECKING) return;
+        if (phase != ReceiveGate.Phase.STARTING && phase != ReceiveGate.Phase.RUNNING) return;
+        armReceiveWindow();
+        if (phase == ReceiveGate.Phase.RUNNING && receiver == null) {
+            if (receiveRestart != null) main.removeCallbacks(receiveRestart);
+            int generation = receiveGate.generation();
+            if (receiveGate.restart(generation)) startRadio(generation);
+        }
+    }
+
+    private void continueReceive(int generation) {
+        if (!prefs(this).getBoolean("enabled", true)) {
+            abortReceive(generation, "Scout Drop is off", null, null, null);
+            return;
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 31 && !getSystemService(AlarmManager.class).canScheduleExactAlarms()) {
+            abortReceive(generation, "Allow alarms and reminders in Scout Drop settings to receive",
+                "Scout Drop needs alarm access", "Open Scout Drop to allow alarms and reminders",
+                new Intent(this, MainActivity.class));
+            return;
+        }
+        if (!receiveGate.acceptCheck(generation)) {
+            finishIdleReceive();
+            return;
+        }
+        receiving = true;
+        armReceiveWindow();
+        Ble.start(this);
+        startRadio(generation);
+    }
+
+    private void abortReceive(int generation, String status, String title, String text, Intent open) {
+        if (receiveGate.current(generation) && receiveGate.phase() == ReceiveGate.Phase.CHECKING) receiveGate.stop();
+        setStatus(status);
+        if (title != null) done(title, text, open);
+        stopIfIdle();
+    }
+
+    private void armReceiveWindow() {
+        prefs(this).edit().putBoolean("receive", true).apply();
+        failures = 0;
+        long until = android.os.SystemClock.elapsedRealtime() + 600000;
+        getSystemService(AlarmManager.class).setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, until, self(RECEIVE_OFF));
+        prefs(this).edit().putLong("receive_until", until).apply();
+        main.removeCallbacks(expire);
+        main.postDelayed(expire, 600000);
+    }
+
+    private void startRadio(int generation) {
         setStatus("Starting AirDrop…");
-        RadioQueue.enqueue(() -> {
-            DropClient.Result up = DropClient.run("start");
-            main.post(() -> {
-                if (destroyed || !receiving || generation != receiveGeneration) return;
-                if (!up.ok()) {
-                    stopReceiver("Couldn't start receiving: " + up.err);
-                    return;
-                }
-                receiver = DropClient.stream(new DropClient.Listener() {
-                    @Override public void onEvent(JSONObject e) {
-                        main.post(() -> {
-                            if (!destroyed && receiving && generation == receiveGeneration) onReceiveEvent(e);
-                        });
-                    }
-                    @Override public void onExit(int code, String err) {
-                        main.post(() -> {
-                            if (!destroyed && receiving && generation == receiveGeneration) onReceiverExit(code, err);
-                        });
-                    }
-                }, "receive", deviceName(this));
+        // A restart already holds one reference. Start again in case the daemon
+        // dropped the link, but don't take a second hold.
+        if (receiveRadio) {
+            RadioQueue.enqueue(() -> {
+                DropClient.Result up = DropClient.run("start");
+                String error = up.ok() ? null
+                    : (up.err == null || up.err.isEmpty() ? "Couldn't start receiving" : up.err);
+                main.post(() -> finishRadioStart(generation, error, false));
             });
-        });
+            return;
+        }
+        RadioQueue.acquire(() -> {
+            DropClient.Result up = DropClient.run("start");
+            if (up.ok()) return null;
+            return up.err == null || up.err.isEmpty() ? "Couldn't start receiving" : up.err;
+        }, error -> main.post(() -> finishRadioStart(generation, error, true)));
+    }
+
+    private void finishRadioStart(int generation, String error, boolean acquired) {
+        boolean held = acquired && error == null;
+        if (destroyed) {
+            receiving = false;
+            if (held && !receiveRadio) releaseRadio();
+            return;
+        }
+        if (!receiveGate.current(generation) || receiveGate.phase() != ReceiveGate.Phase.STARTING) {
+            if (held && !receiveRadio) releaseRadio();
+            finishIdleReceive();
+            return;
+        }
+        if (error != null) {
+            stopReceiver("Couldn't start receiving: " + error);
+            return;
+        }
+        if (!receiveGate.acceptStart(generation)) {
+            if (held) releaseRadio();
+            finishIdleReceive();
+            return;
+        }
+        receiveRadio = true;
+        final DropClient[] self = new DropClient[1];
+        self[0] = DropClient.stream(new DropClient.Listener() {
+            @Override public void onEvent(JSONObject e) {
+                main.post(() -> { if (!destroyed && receiver == self[0]) onReceiveEvent(e); });
+            }
+            @Override public void onExit(int code, String err) {
+                main.post(() -> { if (!destroyed && receiver == self[0]) onReceiverExit(code, err); });
+            }
+        }, "receive", deviceName(this));
+        receiver = self[0];
     }
 
     private void stopReceiver() { stopReceiver("Off"); }
 
     private void stopReceiver(String message) {
-        receiveGeneration++;
+        receiveGate.stop();
+        if (receiveRestart != null) main.removeCallbacks(receiveRestart);
         if (receiving) Ble.stop();
         receiving = false;
         getSystemService(AlarmManager.class).cancel(self(RECEIVE_OFF));
@@ -241,19 +327,34 @@ public final class DropService extends Service {
             receiver.close();
             receiver = null;
         }
+        if (receiveRadio) {
+            receiveRadio = false;
+            releaseRadio();
+        }
         nm.cancel(ID_ASK);
         setStatus(message);
         stopIfIdle();
     }
 
+    private void finishIdleReceive() {
+        if (receiveGate.phase() != ReceiveGate.Phase.IDLE || receiving || receiver != null) return;
+        stopIfIdle();
+    }
+
     private void onReceiverExit(int code, String err) {
         receiver = null;
-        final int generation = receiveGeneration;
+        if (receiveGate.phase() != ReceiveGate.Phase.RUNNING) return;
+        final int generation = receiveGate.generation();
         if (++failures <= 3) {
             setStatus("Restarting receiving…");
-            main.postDelayed(() -> {
-                if (generation == receiveGeneration) startReceiver();
-            }, 3000);
+            if (receiveRestart != null) main.removeCallbacks(receiveRestart);
+            receiveRestart = () -> {
+                receiveRestart = null;
+                if (receiver != null || !receiveGate.current(generation)) return;
+                if (receiveGate.phase() == ReceiveGate.Phase.RUNNING && receiveGate.restart(generation))
+                    startRadio(generation);
+            };
+            main.postDelayed(receiveRestart, 3000);
         } else stopReceiver("Receiving stopped: " + err);
     }
 
@@ -408,20 +509,28 @@ public final class DropService extends Service {
         Ble.start(this);
         request.advertising = true;
         sendStartsInFlight++;
-        RadioQueue.enqueue(() -> {
+        RadioQueue.acquire(() -> {
             DropClient.Result up = DropClient.run("start");
-            main.post(() -> {
-                sendStartsInFlight--;
-                if (destroyed) return;
-                if (currentSend != request) { stopIfIdle(); return; }
-                if (!up.ok()) { sendDone("Can't send", up.err, "failed"); return; }
-                // Give the Mac time to open its listener after a fresh advert.
-                Ble.kick(this);
-                main.postDelayed(() -> {
-                    if (currentSend == request) transmit(request, intent);
-                }, MAC_WAKE_MS);
-            });
-        });
+            if (up.ok()) return null;
+            return up.err == null || up.err.isEmpty() ? "Can't send" : up.err;
+        }, error -> main.post(() -> {
+            sendStartsInFlight--;
+            boolean held = error == null;
+            if (destroyed || currentSend != request) {
+                // The start already ran. Drop the hold even if this service is gone,
+                // unless a newer owner (discovery, receive) still needs the radio.
+                if (held) releaseRadio();
+                if (!destroyed) stopIfIdle();
+                return;
+            }
+            if (error != null) { sendDone("Can't send", error, "failed"); return; }
+            request.radio = true;
+            // Give the Mac time to open its listener after a fresh advert.
+            Ble.kick(this);
+            main.postDelayed(() -> {
+                if (currentSend == request) transmit(request, intent);
+            }, MAC_WAKE_MS);
+        }));
     }
 
     private void transmit(SendRequest request, Intent intent) {
@@ -488,8 +597,14 @@ public final class DropService extends Service {
         }
         request.cancelling = true;
         progress("Cancelling…", -1, -1);
+        request.giveUp = () -> {
+            if (currentSend != request) return;
+            sendDone("Send cancelled", null, "cancelled");
+        };
+        main.postDelayed(request.giveUp, CANCEL_TIMEOUT_MS);
         request.client.cancelTransfer((prevented, error) -> main.post(() -> {
             if (currentSend != request) return;
+            if (prevented || request.terminal != null) main.removeCallbacks(request.giveUp);
             request.cancelling = false;
             if (prevented) sendDone("Send cancelled", null, "cancelled");
             else if (request.terminal != null) request.terminal.run();
@@ -499,7 +614,12 @@ public final class DropService extends Service {
 
     private void clearSend() {
         if (currentSend == null) return;
+        if (currentSend.giveUp != null) main.removeCallbacks(currentSend.giveUp);
         if (currentSend.advertising) Ble.stop();
+        if (currentSend.radio) {
+            currentSend.radio = false;
+            releaseRadio();
+        }
         if (currentSend.client != null) currentSend.client.close();
         currentSend = null;
         nm.cancel(ID_SEND);
@@ -600,17 +720,22 @@ public final class DropService extends Service {
         } catch (Exception ignored) { }
     }
 
+    private void releaseRadio() {
+        RadioQueue.release(() -> DropClient.run("stop"));
+    }
+
     private void stopIfIdle() {
-        // A late "start" must finish before we return the radio to Wi-Fi.
-        if (receiver == null && currentSend == null && sendStartsInFlight == 0 && !receiving) {
+        // Leave the radio to whoever still holds it (a picker, a receive, a send).
+        // stopSelf(startId) keeps the service if a newer command, such as a second
+        // tap, has already been delivered.
+        if (receiver == null && currentSend == null && sendStartsInFlight == 0 && !receiving
+                && receiveGate.phase() == ReceiveGate.Phase.IDLE) {
             sendBroadcast(new Intent(STATE_CHANGED).setPackage(getPackageName()));
             try {
                 TileService.requestListeningState(this, new ComponentName(this, ReceiveTile.class));
             } catch (Exception ignored) { }
-            // Nobody needs the radio: give the Wi-Fi back to itself.
-            RadioQueue.enqueue(() -> DropClient.run("stop"));
             stopForeground(STOP_FOREGROUND_REMOVE);
-            stopSelf();
+            stopSelf(lastStartId);
         }
     }
 

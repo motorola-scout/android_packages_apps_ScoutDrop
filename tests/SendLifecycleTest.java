@@ -14,7 +14,11 @@ public final class SendLifecycleTest {
         cancelWhileProviderIsBlocked();
         cancelAfterDispatchBegins();
         staleShutdownBeforeRetry();
-        System.out.println("ScoutDrop lifecycle: 3 host checks passed");
+        discoverySurvivesLateServiceRelease();
+        failedStartIsNotAHold();
+        duplicateReceiveKeepsTheInFlightCheck();
+        stoppedReceiveRejectsThePendingCheck();
+        System.out.println("ScoutDrop lifecycle: 7 host checks passed");
     }
 
     private static void cancelWhileProviderIsBlocked() throws Exception {
@@ -72,6 +76,68 @@ public final class SendLifecycleTest {
         shutdown.countDown();
         await(end);
         check(calls.equals(Arrays.asList("old stop", "new start")), "shutdown cannot overtake retry");
+    }
+
+    // A picker starts discovery after Cancel. The service's late release must not
+    // be a raw stop that runs after that discovery start.
+    private static void discoverySurvivesLateServiceRelease() throws Exception {
+        List<String> calls = new ArrayList<>();
+        CountDownLatch done = new CountDownLatch(1);
+        RadioQueue.acquire(() -> { calls.add("discovery-start"); return null; }, null);
+        RadioQueue.acquire(() -> { calls.add("service-start"); return null; }, null);
+        RadioQueue.release(() -> calls.add("service-stop"));
+        RadioQueue.enqueue(() -> {
+            calls.add("observed");
+            done.countDown();
+        });
+        await(done);
+        check(calls.equals(Arrays.asList("discovery-start", "observed")),
+            "late service release leaves discovery up");
+        CountDownLatch stopped = new CountDownLatch(1);
+        RadioQueue.release(() -> calls.add("discovery-stop"));
+        RadioQueue.enqueue(() -> stopped.countDown());
+        await(stopped);
+        check(calls.equals(Arrays.asList("discovery-start", "observed", "discovery-stop")),
+            "last owner stops the radio");
+    }
+
+    private static void failedStartIsNotAHold() throws Exception {
+        List<String> calls = new ArrayList<>();
+        CountDownLatch done = new CountDownLatch(1);
+        RadioQueue.release(() -> calls.add("stray-stop"));
+        RadioQueue.acquire(() -> { calls.add("start"); return "down"; }, null);
+        RadioQueue.release(() -> calls.add("stop-after-failure"));
+        RadioQueue.enqueue(() -> done.countDown());
+        await(done);
+        check(calls.equals(Arrays.asList("start")), "a failed start does not take a hold");
+    }
+
+    // Double-tapping receive used to bump the generation, fail the pending Wi-Fi
+    // check, and leave receiving on with no receiver.
+    private static void duplicateReceiveKeepsTheInFlightCheck() {
+        ReceiveGate gate = new ReceiveGate();
+        int first = gate.onRequest();
+        check(first != 0, "receive check starts");
+        check(gate.onRequest() == 0, "second receive joins the check");
+        check(gate.phase() == ReceiveGate.Phase.CHECKING, "still checking");
+        check(gate.current(first) && gate.acceptCheck(first), "pending check is current");
+        check(gate.acceptStart(first), "receiver starts");
+        check(gate.phase() == ReceiveGate.Phase.RUNNING, "receiving");
+        check(gate.onRequest() == 0, "already receiving does not recheck");
+        check(gate.restart(first) && gate.phase() == ReceiveGate.Phase.STARTING, "missing receiver restarts");
+        check(gate.acceptStart(first) && gate.phase() == ReceiveGate.Phase.RUNNING, "restart finishes");
+    }
+
+    private static void stoppedReceiveRejectsThePendingCheck() {
+        ReceiveGate gate = new ReceiveGate();
+        int first = gate.onRequest();
+        gate.stop();
+        check(!gate.acceptCheck(first), "pending check cannot start");
+        check(gate.phase() == ReceiveGate.Phase.IDLE, "receive is off");
+        int again = gate.onRequest();
+        check(again != 0 && again != first, "a later receive gets its own check");
+        check(gate.acceptCheck(again) && gate.acceptStart(again), "that check can start");
+        check(gate.phase() == ReceiveGate.Phase.RUNNING, "receiving again");
     }
 
     private static Thread background(AtomicReference<Throwable> failure, SendGate.Operation body) {
