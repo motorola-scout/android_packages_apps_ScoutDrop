@@ -17,11 +17,31 @@ public final class ShareActivity extends Activity {
   browse=DropClient.stream(new DropClient.Listener() { public void onEvent(JSONObject e) { if("found".equals(e.optString("event")))runOnUiThread(()->peer(e)); }
    public void onExit(int c,String err) { runOnUiThread(()->{ if(sending||done||closed)return; if(c!=0){status.setText("Browse failed: "+err);return;}
     if(browses<MAX_BROWSES){ if(seen.isEmpty())Ble.kick(ShareActivity.this); browse(); } else status.setText(seen.isEmpty()?"No devices found. Open AirDrop on the Mac and try again.":"Choose a device"); }); } },"browse","15"); }
- private void peer(JSONObject e) { String id=e.optString("id"); String target=id.length()==17?id:e.optString("addr",id); /* AWDL MAC: the daemon sends with --mac */ String name=e.optString("name",target); if(target.isEmpty()||!seen.add(target))return; status.setText("Choose a device"); Button b=new Button(this); b.setText(name); layout.addView(b); b.setOnClickListener(v->{ b.setEnabled(false); sending=true; status.setText("Preparing files…"); new Thread(()->send(target,name)).start(); }); }
+ private void peer(JSONObject e) {
+  if (sending || done || closed) return;
+  String id=e.optString("id"); String target=id.length()==17?id:e.optString("addr",id); /* AWDL MAC: the daemon sends with --mac */
+  String name=e.optString("name",target);
+  if(target.isEmpty()||!seen.add(target))return;
+  status.setText("Choose a device");
+  Button b=new Button(this); b.setText(name); layout.addView(b);
+  b.setOnClickListener(v->{
+   if (sending || done || closed) return;
+   sending=true;
+   ui.removeCallbacks(kicker);
+   // Only the status and peer buttons are present until we add Cancel.
+   for (int k=1; k<layout.getChildCount(); k++) layout.getChildAt(k).setEnabled(false);
+   status.setText("Preparing files…");
+   new Thread(()->send(target,name)).start();
+  });
+ }
  private void send(String target,String name) {
  Intent x=new Intent(this,DropService.class).setAction(DropService.SEND).putExtra(DropService.EXTRA_TARGET,target).putExtra(DropService.EXTRA_NAME,name).putParcelableArrayListExtra(DropService.EXTRA_FILES,uris).putExtra(DropService.EXTRA_URL,url).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
  if(!uris.isEmpty()){ android.content.ClipData clip=android.content.ClipData.newRawUri("files",uris.get(0)); for(int i=1;i<uris.size();i++)clip.addItem(new android.content.ClipData.Item(uris.get(i)));x.setClipData(clip); }
- startForegroundService(x); runOnUiThread(()->{status.setText("Sending to "+name);cancelButton=new Button(this);cancelButton.setText("Cancel");layout.addView(cancelButton);cancelButton.setOnClickListener(v->DropService.command(this,DropService.CANCEL_SEND));});
+ startForegroundService(x); runOnUiThread(()->{
+  if (done || closed) return;
+  status.setText("Sending to "+name);cancelButton=new Button(this);cancelButton.setText("Cancel");layout.addView(cancelButton);
+  cancelButton.setOnClickListener(v->DropService.command(this,DropService.CANCEL_SEND));
+ });
  }
  private final BroadcastReceiver updates=new BroadcastReceiver(){public void onReceive(Context c,Intent i){if(done)return;String p=i.getStringExtra("progress");if(p!=null)status.setText(p);String r=i.getStringExtra("sendResult");if(r!=null&&sending)finished(r,p);}};
  /** The send ended: say how, swap Cancel for Done, and close by itself after a delivery. */
