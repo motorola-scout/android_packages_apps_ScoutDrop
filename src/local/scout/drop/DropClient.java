@@ -17,6 +17,7 @@ final class DropClient {
  static final class Result { final int code; final String out,err; Result(int c,String o,String e){code=c;out=o;err=e;} boolean ok(){return code==0;} }
  private static Context context;
  private static final AtomicLong ids=new AtomicLong();
+ private final SendGate sendGate = new SendGate();
  private volatile LocalSocket socket; private volatile Owly legacy; private volatile boolean closed;
  static void init(Context c){context=c.getApplicationContext();}
  static boolean debug(){return context!=null && DropService.prefs(context).getBoolean("debug_transport",false);}
@@ -42,23 +43,46 @@ final class DropClient {
    if(!r.getBoolean("ok"))throw new IOException("fetch failed: "+r.optString("error"));
   }
  }
- private static void copy(InputStream in,OutputStream out)throws IOException {byte[] b=new byte[65536];int n;while((n=in.read(b))!=-1)out.write(b,0,n);}
+ private void copy(InputStream in,OutputStream out)throws IOException {byte[] b=new byte[65536];int n;while(!sendGate.isCancelled()&&!closed&&(n=in.read(b))!=-1)out.write(b,0,n);}
  static DropClient stream(Listener listener,String... args){return start(listener,null,args);}
  static DropClient sendFiles(Listener listener,String target,ArrayList<Uri> uris){return start(listener,uris,"send",target);}
  private static DropClient start(Listener listener,ArrayList<Uri> uris,String... args){DropClient d=new DropClient();new Thread(()->{
  ArrayList<ParcelFileDescriptor> handles=new ArrayList<>();ArrayList<File> temporary=new ArrayList<>();
  try{JSONObject cmd=command(args);ArrayList<String> legacyArgs=new ArrayList<>(Arrays.asList(args));
+ boolean outgoing="send".equals(args[0])||"sendurl".equals(args[0]);
  if(uris!=null){JSONArray files=new JSONArray();FileDescriptor[] fds=new FileDescriptor[uris.size()];for(int i=0;i<uris.size();i++){
+ if(d.closed||d.sendGate.isCancelled())return;
  Uri u=uris.get(i);String name="file";try(Cursor c=context.getContentResolver().query(u,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){if(c!=null&&c.moveToFirst()&&c.getString(0)!=null)name=c.getString(0);}
  ParcelFileDescriptor p=context.getContentResolver().openFileDescriptor(u,"r");if(p==null)throw new IOException("Cannot open "+u);handles.add(p);boolean regular=false;long size=0;
  try{StructStat st=Os.fstat(p.getFileDescriptor());regular=OsConstants.S_ISREG(st.st_mode);size=st.st_size;if(regular)Os.lseek(p.getFileDescriptor(),0,OsConstants.SEEK_SET);}catch(Exception ignored){regular=false;}
- if(!regular){File f=File.createTempFile("send-",".tmp",context.getCacheDir());temporary.add(f);try(InputStream in=new ParcelFileDescriptor.AutoCloseInputStream(p);OutputStream out=new FileOutputStream(f)){copy(in,out);}handles.remove(p);p=ParcelFileDescriptor.open(f,ParcelFileDescriptor.MODE_READ_ONLY);handles.add(p);size=f.length();}
+ if(!regular){File f=File.createTempFile("send-",".tmp",context.getCacheDir());temporary.add(f);try(InputStream in=new ParcelFileDescriptor.AutoCloseInputStream(p);OutputStream out=new FileOutputStream(f)){d.copy(in,out);}handles.remove(p);if(d.closed||d.sendGate.isCancelled())return;p=ParcelFileDescriptor.open(f,ParcelFileDescriptor.MODE_READ_ONLY);handles.add(p);size=f.length();}
  String mime=context.getContentResolver().getType(u);if(mime==null)mime="application/octet-stream";files.put(new JSONObject().put("name",name).put("size",size).put("mime",mime));fds[i]=p.getFileDescriptor();legacyArgs.add("/proc/"+android.os.Process.myPid()+"/fd/"+p.getFd());}
- cmd.put("target",args[1]).put("files",files);if(!debug()){d.socket=connect();write(d.socket,cmd,fds);}}
- if(debug()){java.util.concurrent.CountDownLatch done=new java.util.concurrent.CountDownLatch(1);d.legacy=Owly.stream(new Owly.Listener(){public void onEvent(JSONObject e){listener.onEvent(e);}public void onExit(int c,String err){listener.onExit(c,err);done.countDown();}},legacyArgs.toArray(new String[0]));if(d.legacy!=null)done.await();return;}
- int attempts=0;while(!d.closed){try{if(d.socket==null){d.socket=connect();write(d.socket,cmd,null);}d.socket.setSoTimeout(0);InputStream in=d.socket.getInputStream();while(!d.closed){JSONObject e=new JSONObject(line(in));if(e.has("ok")){if(!e.optBoolean("ok"))throw new IOException(e.optString("error"));continue;}listener.onEvent(e);String event=e.optString("event");if("done".equals(event)||"result".equals(event)||"failed".equals(event)||"error".equals(event)){listener.onExit(("failed".equals(event)||"error".equals(event))?1:0,e.optString("reason",e.optString("message")));return;}}}catch(Exception ex){if(d.closed)return;if(!"receive".equals(args[0])||++attempts>3)throw ex;}finally{if(d.socket!=null)try{d.socket.close();}catch(Exception ignored){}d.socket=null;}Thread.sleep(2000);}
- }catch(Exception e){if(!d.closed)listener.onExit(-1,e.toString());}finally{if(d.socket!=null)try{d.socket.close();}catch(Exception ignored){}for(ParcelFileDescriptor p:handles)try{p.close();}catch(Exception ignored){}for(File f:temporary)f.delete();}
+ cmd.put("target",args[1]).put("files",files);if(!debug()){if(d.closed||d.sendGate.isCancelled())return;d.socket=connect();if(!d.sendGate.dispatch(()->write(d.socket,cmd,fds)))return;}}
+ if(debug()){
+   java.util.concurrent.CountDownLatch done=new java.util.concurrent.CountDownLatch(1);
+   SendGate.Operation launch=()->d.legacy=Owly.stream(new Owly.Listener(){
+    public void onEvent(JSONObject e){listener.onEvent(e);}
+    public void onExit(int c,String err){d.sendGate.finish();listener.onExit(c,err);done.countDown();}
+   },legacyArgs.toArray(new String[0]));
+   if(outgoing){if(!d.sendGate.dispatch(launch))return;}else launch.run();
+   if(d.legacy!=null)done.await();return;
+  }
+ int attempts=0;while(!d.closed){try{if(d.socket==null){if(outgoing&&d.sendGate.isCancelled())return;d.socket=connect();if(outgoing){if(!d.sendGate.dispatch(()->write(d.socket,cmd,null)))return;}else write(d.socket,cmd,null);}d.socket.setSoTimeout(0);InputStream in=d.socket.getInputStream();while(!d.closed){JSONObject e=new JSONObject(line(in));if(e.has("ok")){if(!e.optBoolean("ok"))throw new IOException(e.optString("error"));continue;}listener.onEvent(e);String event=e.optString("event");if("done".equals(event)||"result".equals(event)||"failed".equals(event)||"error".equals(event)){d.sendGate.finish();listener.onExit(("failed".equals(event)||"error".equals(event))?1:0,e.optString("reason",e.optString("message")));return;}}}catch(Exception ex){if(d.closed)return;if(!"receive".equals(args[0])||++attempts>3)throw ex;}finally{if(d.socket!=null)try{d.socket.close();}catch(Exception ignored){}d.socket=null;}Thread.sleep(2000);}
+ }catch(Exception e){d.sendGate.finish();if(!d.closed)listener.onExit(-1,e.toString());}finally{if(d.socket!=null)try{d.socket.close();}catch(Exception ignored){}for(ParcelFileDescriptor p:handles)try{p.close();}catch(Exception ignored){}for(File f:temporary)f.delete();}
  },"scoutdrop-"+args[0]).start();return d;}
  void send(String action){if(legacy!=null){legacy.send(action);return;}new Thread(()->{try{if(socket!=null)write(socket,command(action),null);}catch(Exception ignored){}}).start();}
- void close(){closed=true;if(legacy!=null)legacy.close();if(socket!=null)try{socket.close();}catch(Exception ignored){}}
+ interface CancelListener { void onComplete(boolean prevented, String error); }
+ void cancelTransfer(CancelListener listener) {
+  sendGate.requestCancel();
+  new Thread(()->{
+   try {
+    boolean prevented=sendGate.cancel(()->{
+     Result result=run("cancel");
+     if(!result.ok())throw new IOException(result.err);
+    });
+    listener.onComplete(prevented,null);
+   }catch(Exception e){listener.onComplete(false,e.getMessage());}
+  },"scoutdrop-cancel").start();
+ }
+ void close(){sendGate.requestCancel();closed=true;if(legacy!=null)legacy.close();if(socket!=null)try{socket.close();}catch(Exception ignored){}}
 }
